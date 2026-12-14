@@ -50,6 +50,7 @@ def leer_config(ruta: Path) -> configparser.ConfigParser:
         "fusionsolar": {"dominio": "intl.fusionsolar.huawei.com", "usuario": "", "codigo_sistema": "", "idioma": "es_ES"},
         "analisis": {"hora_inicio_sol": "8", "hora_fin_sol": "16", "corriente_minima_a": "3",
                      "umbral_string_bajo": "0.75", "umbral_voltaje_bajo": "0.8", "veces_para_avisar": "3",
+                     "caida_voltaje_panel": "0.07", "caida_corriente_hist": "0.15", "lecturas_minimas_base": "10",
                      "ignorar_strings": ""},
         "correo": {"servidor": "smtp.gmail.com", "puerto": "587", "usuario": "", "clave": "", "para": "",
                    "hora_resumen": "18"},
@@ -164,42 +165,120 @@ def ultima_lectura(db) -> int | None:
     return r["t"] if r and r["t"] else None
 
 
-def analizar_strings(db, cfg, ts: int) -> None:
-    """Compara los strings de cada inversor en la lectura ts y acumula hallazgos del día."""
+def _strings_lectura(db, ts: int, usados, i_min: float) -> dict:
+    """Strings de la lectura ts con sol suficiente: {id: {"planta", "sn", "ss": [...]}}."""
+    res = {}
+    for r in db.execute("""SELECT l.id, l.conectado, l.strings, i.sn, i.codigo_planta FROM lecturas_inversor l
+                           JOIN inversores i ON i.id=l.id WHERE l.ts=?""", (ts,)):
+        if not r["conectado"]:
+            continue
+        ss = [s for s in json.loads(r["strings"] or "[]") if s["n"] in usados.get(r["id"], set()) or s["i"] > 0.5]
+        if ss and max(s["i"] for s in ss) >= i_min:
+            res[r["id"]] = {"planta": r["codigo_planta"], "sn": r["sn"], "ss": ss}
+    return res
+
+
+def _relativos(lectura: dict) -> dict:
+    """Cada string frente a sus pares en el mismo momento: {(id, n): (v/v_pares, i/i_pares)}.
+
+    Pares = los otros strings del mismo inversor; si el inversor tiene uno solo, los strings de los
+    otros inversores de la misma planta. Al comparar en el mismo instante se cancelan nubes y temperatura.
+    """
+    res = {}
+    for iid, inv in lectura.items():
+        for s in inv["ss"]:
+            pares = [o for o in inv["ss"] if o["n"] != s["n"]]
+            if not pares:
+                pares = [o for jid, otro in lectura.items() if jid != iid and otro["planta"] == inv["planta"] for o in otro["ss"]]
+            pv = [o["v"] for o in pares if o["v"] > 50]
+            pi = [o["i"] for o in pares if o["i"] > 0.3]
+            if pv and pi and s["v"] > 0:
+                res[(iid, s["n"])] = (s["v"] / statistics.median(pv), s["i"] / statistics.median(pi))
+    return res
+
+
+def lineas_base(db, cfg, antes_de: int, dias: int = 30) -> dict:
+    """Relación normal de cada string con sus pares (mediana de los últimos días, sin contar hoy).
+
+    Devuelve {(id, n): (rel_v, rel_i, cantidad_de_lecturas)}.
+    """
+    a = cfg["analisis"]
+    h0, h1, i_min = int(a["hora_inicio_sol"]), int(a["hora_fin_sol"]), float(a["corriente_minima_a"])
+    usados = strings_usados(db)
+    # Los días en que un string ya tenía falla no cuentan como "normales" (si no, la falla se volvería normal)
+    con_falla = {(r["fecha"], r["id"], r["n"]) for r in db.execute(
+        "SELECT fecha, id, n FROM hallazgos WHERE tipo IN ('panel_caido','corriente_baja','voltaje_bajo')")}
+    acum: dict = {}
+    for (t,) in db.execute("SELECT DISTINCT ts FROM lecturas_inversor WHERE ts>=? AND ts<?",
+                           (antes_de - dias * 86400, antes_de)):
+        if not (h0 <= dt.datetime.fromtimestamp(t).hour < h1):
+            continue
+        fecha = dt.datetime.fromtimestamp(t).date().isoformat()
+        for clave, (rv, ri) in _relativos(_strings_lectura(db, t, usados, i_min)).items():
+            if (fecha, clave[0], clave[1]) in con_falla:
+                continue
+            acum.setdefault(clave, ([], []))
+            acum[clave][0].append(rv)
+            acum[clave][1].append(ri)
+    return {k: (statistics.median(v), statistics.median(i), len(v)) for k, (v, i) in acum.items()}
+
+
+def analizar_strings(db, cfg, ts: int, base: dict | None = None) -> None:
+    """Revisa los strings en la lectura ts y acumula hallazgos del día.
+
+    Con historia suficiente (>= lecturas_minimas_base), compara cada string con su propia relación normal
+    frente a sus pares: así detecta un solo panel caído (el voltaje baja ~1/N) aunque el string sea más
+    corto o distinto por diseño. Sin historia, usa los umbrales fijos.
+    """
     a = cfg["analisis"]
     hora = dt.datetime.fromtimestamp(ts).hour
     if not (int(a["hora_inicio_sol"]) <= hora < int(a["hora_fin_sol"])):
         return
     i_min, umbral_i, umbral_v = float(a["corriente_minima_a"]), float(a["umbral_string_bajo"]), float(a["umbral_voltaje_bajo"])
+    caida_v, caida_i = float(a["caida_voltaje_panel"]), float(a["caida_corriente_hist"])
+    min_base = int(a["lecturas_minimas_base"])
     ignorar = {x.strip().upper() for x in a["ignorar_strings"].split(",") if x.strip()}
     fecha = dt.datetime.fromtimestamp(ts).date().isoformat()
-    usados = strings_usados(db)
-    for r in db.execute("""SELECT l.id, l.conectado, l.strings, i.sn FROM lecturas_inversor l
-                           JOIN inversores i ON i.id=l.id WHERE l.ts=?""", (ts,)).fetchall():
-        if not r["conectado"]:
-            continue
-        ss = [s for s in json.loads(r["strings"] or "[]") if s["n"] in usados.get(r["id"], set()) or s["i"] > 0.5]
-        if len(ss) < 1:
-            continue
+    inicio_dia = int(dt.datetime.combine(dt.datetime.fromtimestamp(ts).date(), dt.time()).timestamp())
+    if base is None:
+        base = lineas_base(db, cfg, inicio_dia)
+    lectura = _strings_lectura(db, ts, strings_usados(db), i_min)
+    rel = _relativos(lectura)
+
+    for iid, inv in lectura.items():
+        ss = inv["ss"]
         i_max = max(s["i"] for s in ss)
-        if i_max < i_min:  # poco sol, no se puede juzgar
-            continue
         voltajes = [s["v"] for s in ss if s["v"] > 50]
         v_med = statistics.median(voltajes) if len(voltajes) >= 2 else None
         for s in ss:
-            if f"{r['sn']}:{s['n']}".upper() in ignorar:
+            if f"{inv['sn']}:{s['n']}".upper() in ignorar:
                 continue
             problemas = []
+            b = base.get((iid, s["n"]))
+            r = rel.get((iid, s["n"]))
             if s["i"] < 0.3:
                 problemas.append(("sin_corriente", f"{s['i']:.1f} A con {s['v']:.0f} V; el mejor string da {i_max:.1f} A"))
-            elif len(ss) >= 2 and s["i"] < umbral_i * i_max:
-                problemas.append(("corriente_baja", f"{s['i']:.1f} A = {100 * s['i'] / i_max:.0f}% del mejor string ({i_max:.1f} A)"))
-            if v_med and 50 < s["v"] < umbral_v * v_med:
-                problemas.append(("voltaje_bajo", f"{s['v']:.0f} V contra {v_med:.0f} V de mediana"))
+            elif b and r and b[2] >= min_base:
+                # Comparación con su propia historia
+                dv = 1 - r[0] / b[0] if b[0] else 0
+                di = 1 - r[1] / b[1] if b[1] else 0
+                if dv >= caida_v:
+                    n_eq = round(1 / dv) if dv > 0 else 0
+                    problemas.append(("panel_caido", f"voltaje {100 * dv:.0f}% más bajo que lo normal frente a los demás "
+                                      f"({s['v']:.0f} V); equivale a ~1 panel en un string de {n_eq}"))
+                if di >= caida_i:
+                    problemas.append(("corriente_baja", f"corriente {100 * di:.0f}% más baja que lo normal frente a los demás "
+                                      f"({s['i']:.1f} A)"))
+            else:
+                # Sin historia todavía: umbrales fijos
+                if len(ss) >= 2 and s["i"] < umbral_i * i_max:
+                    problemas.append(("corriente_baja", f"{s['i']:.1f} A = {100 * s['i'] / i_max:.0f}% del mejor string ({i_max:.1f} A)"))
+                if v_med and 50 < s["v"] < umbral_v * v_med:
+                    problemas.append(("voltaje_bajo", f"{s['v']:.0f} V contra {v_med:.0f} V de mediana"))
             for tipo, detalle in problemas:
                 db.execute("""INSERT INTO hallazgos VALUES(?,?,?,?,1,?,?)
                               ON CONFLICT(fecha,id,n,tipo) DO UPDATE SET veces=veces+1, detalle=excluded.detalle,
-                              ultimo_ts=excluded.ultimo_ts""", (fecha, r["id"], s["n"], tipo, detalle, ts))
+                              ultimo_ts=excluded.ultimo_ts""", (fecha, iid, s["n"], tipo, detalle, ts))
     db.commit()
 
 
@@ -252,7 +331,8 @@ def calcular_avisos(db, cfg, ts: int) -> list[tuple[str, str, str]]:
     veces = int(cfg["analisis"]["veces_para_avisar"])
     hoy = dt.date.today().isoformat()
     textos = {"sin_corriente": "no está dando corriente", "corriente_baja": "da menos corriente que los demás",
-              "voltaje_bajo": "tiene voltaje bajo (posible panel o diodo dañado)"}
+              "voltaje_bajo": "tiene voltaje bajo (posible panel o diodo dañado)",
+              "panel_caido": "parece tener un panel caído o en corto"}
     for r in db.execute("""SELECT h.*, i.nombre inv, i.codigo_planta FROM hallazgos h JOIN inversores i ON i.id=h.id
                            WHERE h.fecha=? AND h.veces>=?""", (hoy, veces)):
         avisos.append((f"string|{r['id']}|{r['n']}|{r['tipo']}|{hoy}", "atencion",
@@ -388,7 +468,8 @@ def datos_panel(db) -> dict:
     nombres = {c: p["nombre"] for c, p in plantas.items()}
     alarmas = [dict(r) | {"planta": nombres.get(r["codigo_planta"], r["codigo_planta"]), "desde": _fecha_ms(r["desde_ms"])}
                for r in db.execute("SELECT * FROM alarmas_activas ORDER BY desde_ms DESC")]
-    textos = {"sin_corriente": "Sin corriente", "corriente_baja": "Corriente baja", "voltaje_bajo": "Voltaje bajo"}
+    textos = {"sin_corriente": "Sin corriente", "corriente_baja": "Corriente baja", "voltaje_bajo": "Voltaje bajo",
+              "panel_caido": "Panel caído"}
     hallazgos = [{"planta": nombres.get(r["codigo_planta"], ""), "inversor": r["inv"], "n": r["n"],
                   "tipo": textos[r["tipo"]], "veces": r["veces"], "texto": r["detalle"]}
                  for r in db.execute("""SELECT h.*, i.nombre inv, i.codigo_planta FROM hallazgos h

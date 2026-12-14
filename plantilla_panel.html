@@ -195,7 +195,7 @@ function detalle(p) {
     else strs = (inv.hora_strings ? `<div class="sub">Mejor lectura de hoy (${inv.hora_strings}) · barra = corriente frente al mejor string</div>` : "") +
       inv.strings.map(s => {
         const mal = s.problemas.length > 0;
-        const tags = s.problemas.map(t => `<span class="tag">⚠ ${({sin_corriente:"Sin corriente",corriente_baja:"Corriente baja",voltaje_bajo:"Voltaje bajo"})[t]}</span>`).join("");
+        const tags = s.problemas.map(t => `<span class="tag">⚠ ${({sin_corriente:"Sin corriente",corriente_baja:"Corriente baja",voltaje_bajo:"Voltaje bajo",panel_caido:"Panel caído"})[t]}</span>`).join("");
         return `<div class="str"><b>PV${s.n}</b><div class="bar ${mal?"mal":""}" title="${fmt(s.pct,0)}% del mejor string"><span style="width:${Math.min(s.pct,100)}%"></span></div>
           <span class="n">${fmt(s.i,1)} A · ${fmt(s.v,0)} V</span><span>${tags}</span></div>`;
       }).join("");

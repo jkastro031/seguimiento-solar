@@ -53,6 +53,23 @@ Si todo sale bien, se crea `panel.html`. Luego, para que corra solo cada 30 minu
 
 El PC tiene que estar encendido para que corra. Si estuvo apagado, la tarea se pone al día cuando lo prendes.
 
+## Cómo detecta un panel caído
+
+Tus inversores miden **cada string**, no cada panel. Cuando un panel se cae (diodo de bypass quemado o panel en
+corto), el voltaje de su string baja más o menos 1/N, donde N es la cantidad de paneles del string: un 10 % en un
+string de 10 paneles.
+
+El programa aprende cuál es la relación **normal** de cada string con los demás del mismo inversor. Si el inversor
+tiene un solo string, lo compara con los otros inversores de la planta. Para eso usa los últimos 30 días con buen sol.
+Si un string queda un 7 % o más por debajo de lo normal en 3 lecturas del mismo día, avisa con **Panel caído** y
+calcula a cuántos paneles equivale.
+
+- Al comparar strings en el mismo momento se cancelan las nubes y la temperatura.
+- Un string más corto por diseño no da falsas alarmas: lo que cuenta es que cambie frente a su propia historia.
+- Necesita unos 2 días de historia con sol. Mientras tanto usa umbrales fijos, menos sensibles.
+- Para saber **cuál** panel del string es, hay que ir al sitio: medir el voltaje en circuito abierto (Voc) panel por
+  panel o usar una cámara térmica (el panel malo se ve más caliente).
+
 ## Cosas a tener en cuenta
 
 - **Límites de Huawei.** La API limita cuántas consultas haces. Cada 30 minutos está dentro de lo permitido.

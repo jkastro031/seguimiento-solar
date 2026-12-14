@@ -31,6 +31,13 @@ jobs:
             echo "Primera ejecución: no hay historial todavía"
           fi
 
+      - name: Resolver el servidor de Huawei
+        # El DNS de Huawei no responde a los servidores de GitHub; se pregunta a Google (8.8.8.8)
+        run: |
+          host="${{ vars.FS_DOMINIO || 'intl.fusionsolar.huawei.com' }}"
+          ip=$(dig +short @8.8.8.8 "$host" A | grep -E '^[0-9.]+$' | tail -1)
+          if [ -n "$ip" ]; then echo "$ip $host" | sudo tee -a /etc/hosts; else echo "No se pudo resolver $host"; fi
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"

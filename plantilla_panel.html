@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Seguimiento de plantas solares</title>
+<meta name="claude:search" content="Panel de seguimiento de plantas solares fotovoltaicas: estado de cada planta, producción diaria de los últimos 30 días, alarmas activas y revisión de strings de paneles por inversor. Tablero tipo monitoreo con indicadores, gráfico de barras y tablas desplegables.">
+<style>
+:root{
+  color-scheme:light;
+  --page:#f9f9f9;--surface:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+  --ring:rgba(11,11,11,.10);--series:#257de0;--series-soft:#cce3fd;
+  --good:#0aac23;--warn:#fbb315;--serious:#f18a59;--crit:#dc3c3d;--muted:#9a9a9a;
+}
+@media (prefers-color-scheme:dark){
+  :root{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--grid:#303030;--axis:#474747;
+    --ring:rgba(255,255,255,.10);--series:#338ced;--series-soft:#0e3d7e;--muted:#6f6f6f}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:24px 20px 60px}
+header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:20px}
+h1{font-size:22px;margin:0}
+h2{font-size:16px;margin:0 0 12px}
+.sub{color:var(--ink2);font-size:13px}
+.demo{background:var(--warn);color:#0b0b0b;padding:8px 14px;border-radius:8px;margin-bottom:16px;font-weight:600}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:18px;margin-bottom:18px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px}
+.tile{background:var(--surface);border:1px solid var(--ring);border-radius:12px;padding:14px 16px}
+.tile .v{font-size:28px;font-weight:600}
+.tile .l{color:var(--ink2);font-size:13px}
+.estado{display:inline-flex;align-items:center;gap:6px;font-weight:500;white-space:nowrap}
+.estado i{font-style:normal;display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;color:#fff;font-size:11px;font-weight:700}
+.normal i{background:var(--good)} .falla i{background:var(--crit)} .desconectada i{background:var(--muted)} .desconocido i{background:var(--muted)}
+.atencion i{background:var(--warn);color:#0b0b0b} .bueno i{background:var(--good)} .critico i{background:var(--crit)}
+table{width:100%;border-collapse:collapse}
+th{text-align:left;font-weight:500;color:var(--ink2);font-size:12px;padding:6px 8px;border-bottom:1px solid var(--axis)}
+td{padding:8px;border-bottom:1px solid var(--grid);vertical-align:middle}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+tr.planta{cursor:pointer}
+tr.planta:hover td{background:color-mix(in srgb,var(--series) 6%,transparent)}
+tr.detalle td{background:color-mix(in srgb,var(--ink) 3%,transparent);padding:12px 16px}
+.flecha{display:inline-block;width:14px;color:var(--ink2);transition:transform .15s}
+tr.abierta .flecha{transform:rotate(90deg)}
+.inv{margin-bottom:14px}
+.inv-t{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:6px}
+.inv-t b{font-weight:600}
+.str{display:grid;grid-template-columns:48px 1fr 130px 140px;gap:10px;align-items:center;font-size:13px;margin:4px 0}
+.bar{height:10px;background:var(--grid);border-radius:4px;overflow:hidden}
+.bar span{display:block;height:100%;background:var(--series);border-radius:0 4px 4px 0}
+.bar.mal span{background:var(--warn)}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;background:var(--warn);color:#0b0b0b;margin-right:4px}
+.vacio{color:var(--ink2);font-style:italic}
+.grafico{position:relative}
+.tip{position:absolute;pointer-events:none;background:var(--surface);border:1px solid var(--ring);border-radius:8px;padding:6px 10px;
+  font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.12);white-space:nowrap;display:none;z-index:2}
+svg text{fill:var(--ink2);font-size:11px}
+.spark{display:block}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+@media (max-width:860px){.grid2{grid-template-columns:1fr}.ocultable{display:none}}
+</style>
+</head>
+<body>
+<main>
+  <div id="demo" class="demo" hidden>DATOS DE DEMOSTRACIÓN – no son lecturas reales. Configura la API para ver tus plantas.</div>
+  <header>
+    <h1>Seguimiento de plantas solares</h1>
+    <span class="sub" id="act"></span>
+  </header>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card">
+    <h2>Producción total por día – últimos 30 días (kWh)</h2>
+    <div class="grafico" id="g-total"></div>
+  </section>
+
+  <section class="card">
+    <h2>Plantas</h2>
+    <p class="sub" style="margin-top:-6px">Haz clic en una planta para ver sus inversores y strings.</p>
+    <div style="overflow-x:auto">
+    <table id="t-plantas">
+      <thead><tr><th></th><th>Estado</th><th>Planta</th><th class="n">kWp</th><th class="n">Hoy kWh</th>
+        <th class="n">kWh/kWp</th><th class="ocultable">Últimos 30 días</th><th class="n ocultable">Total MWh</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>Alarmas activas</h2>
+      <div id="alarmas"></div>
+    </section>
+    <section class="card">
+      <h2>Strings a revisar hoy</h2>
+      <div id="hallazgos"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Avisos recientes</h2>
+    <div id="avisos"></div>
+  </section>
+</main>
+
+<script>
+const D = /*__DATOS__*/null;
+const DEMO = __DEMO__;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt = (x, d=1) => (x ?? 0).toLocaleString("es-CO", {minimumFractionDigits:d, maximumFractionDigits:d});
+const ICON = {normal:"✓", falla:"!", desconectada:"–", desconocido:"?", atencion:"!", bueno:"✓", critico:"!"};
+const estado = (clase, txt) => `<span class="estado ${clase}"><i aria-hidden="true">${ICON[clase]||"?"}</i>${esc(txt)}</span>`;
+
+if (DEMO) document.getElementById("demo").hidden = false;
+document.getElementById("act").textContent = "Actualizado: " + D.actualizado;
+
+// ---- tiles
+const k = D.kpi;
+document.getElementById("tiles").innerHTML = [
+  [fmt(k.kwh_hoy) + " kWh", "Producción de hoy"],
+  [estado("normal", k.normal), "Plantas normales"],
+  [estado("falla", k.falla), "Plantas con falla"],
+  [estado("desconectada", k.desconectada), "Plantas desconectadas"],
+  [D.alarmas.length, "Alarmas activas"],
+  [D.hallazgos.length, "Strings a revisar"],
+].map(([v,l]) => `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div></div>`).join("");
+
+// ---- gráfico de barras total diario con tooltip
+function barras(cont, dias, vals) {
+  const W = Math.max(cont.clientWidth, 320), H = 200, m = {l:44, r:8, t:10, b:24};
+  const max = Math.max(1, ...vals), paso = niceStep(max);
+  const top = Math.ceil(max / paso) * paso;
+  const iw = W - m.l - m.r, ih = H - m.t - m.b, bw = iw / vals.length;
+  const y = v => m.t + ih - (v / top) * ih;
+  let s = `<svg width="${W}" height="${H}" role="img" aria-label="Producción total diaria">`;
+  for (let v = 0; v <= top; v += paso)
+    s += `<line x1="${m.l}" x2="${W-m.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(${v? "--grid":"--axis"})"/>` +
+         `<text x="${m.l-6}" y="${y(v)+4}" text-anchor="end">${fmt(v,0)}</text>`;
+  vals.forEach((v, i) => {
+    const x = m.l + i * bw + 1, w = Math.max(bw - 2, 1), h = Math.max(ih - (y(v) - m.t), 0);
+    if (v > 0) s += `<path d="M${x},${m.t+ih} v${-Math.max(h-4,0)} q0,-4 4,-4 h${Math.max(w-8,0)} q4,0 4,4 v${Math.max(h-4,0)} z" fill="var(--series)"/>`;
+    if (i % 5 === 4 || i === vals.length - 1) s += `<text x="${x + w/2}" y="${H-6}" text-anchor="middle">${dias[i].slice(8)}/${dias[i].slice(5,7)}</text>`;
+    s += `<rect x="${m.l + i*bw}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent" data-i="${i}"/>`;
+  });
+  cont.innerHTML = s + `</svg><div class="tip"></div>`;
+  const tip = cont.querySelector(".tip");
+  cont.querySelectorAll("rect[data-i]").forEach(r => {
+    r.addEventListener("mousemove", e => {
+      const i = +r.dataset.i, b = cont.getBoundingClientRect();
+      tip.innerHTML = `<b>${dias[i].split("-").reverse().join("/")}</b><br>${fmt(vals[i])} kWh`;
+      tip.style.display = "block";
+      tip.style.left = Math.min(e.clientX - b.left + 12, b.width - 120) + "px";
+      tip.style.top = (e.clientY - b.top - 40) + "px";
+    });
+    r.addEventListener("mouseleave", () => tip.style.display = "none");
+  });
+}
+function niceStep(max) { const r = max / 4, p = 10 ** Math.floor(Math.log10(r)), n = r / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+const gTotal = document.getElementById("g-total");
+barras(gTotal, D.dias, D.total_dia);
+addEventListener("resize", () => barras(gTotal, D.dias, D.total_dia));
+
+// ---- sparkline kWh/día por planta
+function spark(serie, kwp) {
+  const W = 140, H = 28, vals = serie.map(v => v ?? 0), max = Math.max(1, ...vals), bw = W / vals.length;
+  let s = `<svg class="spark" width="${W}" height="${H}" aria-hidden="true"><line x1="0" x2="${W}" y1="${H-0.5}" y2="${H-0.5}" stroke="var(--axis)"/>`;
+  vals.forEach((v, i) => { const h = v / max * (H - 2); if (h > 0) s += `<rect x="${i*bw+0.5}" y="${H-1-h}" width="${Math.max(bw-1,1)}" height="${h}" rx="1" fill="var(--series)"/>`; });
+  return s + "</svg>";
+}
+
+// ---- tabla de plantas
+const tb = document.querySelector("#t-plantas tbody");
+const orden = {falla:0, desconectada:1, desconocido:2, normal:3};
+D.plantas.sort((a,b) => orden[a.clase] - orden[b.clase] || a.nombre.localeCompare(b.nombre));
+D.plantas.forEach((p, idx) => {
+  const tr = document.createElement("tr");
+  tr.className = "planta";
+  const sinDatos = p.ultimo_dia_con_datos ? "" : ' <span class="sub">(sin producción en 30 días)</span>';
+  tr.innerHTML = `<td><span class="flecha">▶</span></td><td>${estado(p.clase, p.estado)}</td><td>${esc(p.nombre)}${sinDatos}</td>
+    <td class="n">${fmt(p.kwp,2)}</td><td class="n">${fmt(p.kwh_hoy)}</td><td class="n">${fmt(p.rend,2)}</td>
+    <td class="ocultable" title="kWh por día">${spark(p.serie)}</td><td class="n ocultable">${fmt(p.total_mwh,1)}</td>`;
+  const det = document.createElement("tr");
+  det.className = "detalle"; det.hidden = true;
+  det.innerHTML = `<td colspan="8">${detalle(p)}</td>`;
+  tr.addEventListener("click", () => { det.hidden = !det.hidden; tr.classList.toggle("abierta", !det.hidden); });
+  tb.append(tr, det);
+});
+
+function detalle(p) {
+  if (!p.inversores.length) return '<span class="vacio">Sin inversores registrados.</span>';
+  return p.inversores.map(inv => {
+    const est = inv.conectado ? estado("normal", "Conectado") : estado("desconectada", "Desconectado");
+    let strs;
+    if (!inv.strings.length) strs = `<div class="vacio">Sin datos de strings${inv.conectado ? "" : " (inversor sin comunicación)"}.</div>`;
+    else strs = (inv.hora_strings ? `<div class="sub">Mejor lectura de hoy (${inv.hora_strings}) · barra = corriente frente al mejor string</div>` : "") +
+      inv.strings.map(s => {
+        const mal = s.problemas.length > 0;
+        const tags = s.problemas.map(t => `<span class="tag">⚠ ${({sin_corriente:"Sin corriente",corriente_baja:"Corriente baja",voltaje_bajo:"Voltaje bajo"})[t]}</span>`).join("");
+        return `<div class="str"><b>PV${s.n}</b><div class="bar ${mal?"mal":""}" title="${fmt(s.pct,0)}% del mejor string"><span style="width:${Math.min(s.pct,100)}%"></span></div>
+          <span class="n">${fmt(s.i,1)} A · ${fmt(s.v,0)} V</span><span>${tags}</span></div>`;
+      }).join("");
+    return `<div class="inv"><div class="inv-t"><b>${esc(inv.nombre)}</b><span class="sub">${esc(inv.modelo)} · SN ${esc(inv.sn)}</span>${est}
+      <span class="sub">${fmt(inv.potencia,2)} kW ahora</span></div>${strs}</div>`;
+  }).join("");
+}
+
+// ---- alarmas
+document.getElementById("alarmas").innerHTML = D.alarmas.length ? `<table><thead><tr><th>Gravedad</th><th>Planta</th><th>Alarma</th><th>Desde</th></tr></thead><tbody>` +
+  D.alarmas.map(a => `<tr><td>${estado(a.gravedad === "Crítica" || a.gravedad === "Grave" ? "critico" : "atencion", a.gravedad)}</td>
+    <td>${esc(a.planta)}<div class="sub">${esc(a.dispositivo)}</div></td><td>${esc(a.alarma)}</td><td>${esc(a.desde)}</td></tr>`).join("") + "</tbody></table>"
+  : '<span class="vacio">Sin alarmas activas.</span>';
+
+// ---- hallazgos
+document.getElementById("hallazgos").innerHTML = D.hallazgos.length ? `<table><thead><tr><th>Planta / inversor</th><th>String</th><th>Problema</th></tr></thead><tbody>` +
+  D.hallazgos.map(h => `<tr><td>${esc(h.planta)}<div class="sub">${esc(h.inversor)}</div></td><td>PV${h.n}</td>
+    <td>${estado("atencion", h.tipo)}<div class="sub">${esc(h.texto)} · visto ${h.veces} ${h.veces===1?"vez":"veces"}</div></td></tr>`).join("") + "</tbody></table>"
+  : '<span class="vacio">Todos los strings se ven parejos hoy (o todavía no hay sol suficiente para juzgar).</span>';
+
+// ---- avisos
+document.getElementById("avisos").innerHTML = D.avisos.length ? `<table><tbody>` +
+  D.avisos.map(a => `<tr><td style="width:110px" class="sub">${esc(a.fecha)}</td><td>${estado(a.nivel, "")}</td><td>${esc(a.texto)}</td></tr>`).join("") + "</tbody></table>"
+  : '<span class="vacio">Todavía no hay avisos.</span>';
+</script>
+</body>
+</html>

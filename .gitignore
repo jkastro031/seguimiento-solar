@@ -1,0 +1,8 @@
+# Datos y claves locales: no se suben
+config.ini
+*.db
+*.log
+panel.html
+panel_demo.html
+__pycache__/
+sitio/

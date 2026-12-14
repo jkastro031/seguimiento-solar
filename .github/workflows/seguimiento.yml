@@ -1,0 +1,75 @@
+name: Seguimiento solar
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # cada 30 minutos (GitHub puede retrasarlo unos minutos)
+  workflow_dispatch:          # botón "Run workflow" para ejecutarlo a mano
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: seguimiento
+  cancel-in-progress: false
+
+jobs:
+  seguimiento:
+    runs-on: ubuntu-latest
+    env:
+      TZ: America/Caracas
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Recuperar el historial (rama "datos")
+        run: |
+          if git fetch --depth=1 origin datos 2>/dev/null; then
+            git show FETCH_HEAD:seguimiento.db > seguimiento.db
+            echo "Historial recuperado"
+          else
+            echo "Primera ejecución: no hay historial todavía"
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests
+
+      - name: Consultar FusionSolar, analizar y avisar
+        env:
+          FS_DOMINIO: ${{ vars.FS_DOMINIO }}
+          FS_USUARIO: ${{ secrets.FS_USUARIO }}
+          FS_CODIGO_SISTEMA: ${{ secrets.FS_CODIGO_SISTEMA }}
+          SMTP_USUARIO: ${{ secrets.SMTP_USUARIO }}
+          SMTP_CLAVE: ${{ secrets.SMTP_CLAVE }}
+          SMTP_PARA: ${{ secrets.SMTP_PARA }}
+        run: python seguimiento.py
+
+      - name: Guardar el historial (rama "datos", un solo commit)
+        run: |
+          tmp=$(mktemp -d)
+          cp seguimiento.db "$tmp/"
+          cd "$tmp"
+          git init -q -b datos
+          git add seguimiento.db
+          git -c user.name="seguimiento-bot" -c user.email="seguimiento-bot@users.noreply.github.com" commit -qm "Historial $(date '+%Y-%m-%d %H:%M')"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" datos
+
+      - name: Preparar la página
+        run: mkdir -p sitio && cp panel.html sitio/index.html
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: sitio
+
+  publicar:
+    needs: seguimiento
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.despliegue.outputs.page_url }}
+    steps:
+      - id: despliegue
+        uses: actions/deploy-pages@v4

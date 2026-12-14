@@ -51,6 +51,7 @@ def leer_config(ruta: Path) -> configparser.ConfigParser:
         "analisis": {"hora_inicio_sol": "8", "hora_fin_sol": "16", "corriente_minima_a": "3",
                      "umbral_string_bajo": "0.75", "umbral_voltaje_bajo": "0.8", "veces_para_avisar": "3",
                      "caida_voltaje_panel": "0.07", "caida_corriente_hist": "0.15", "lecturas_minimas_base": "10",
+                     "sol_fuerte_voltaje": "0.5",
                      "ignorar_strings": ""},
         "correo": {"servidor": "smtp.gmail.com", "puerto": "587", "usuario": "", "clave": "", "para": "",
                    "hora_resumen": "18"},
@@ -165,16 +166,32 @@ def ultima_lectura(db) -> int | None:
     return r["t"] if r and r["t"] else None
 
 
-def _strings_lectura(db, ts: int, usados, i_min: float) -> dict:
-    """Strings de la lectura ts con sol suficiente: {id: {"planta", "sn", "ss": [...]}}."""
+def picos_corriente(db, dias: int = 30) -> dict[str, float]:
+    """Corriente máxima de string de cada inversor en los últimos días (su "sol pleno")."""
+    res: dict[str, float] = {}
+    for r in db.execute("SELECT id, strings FROM lecturas_inversor WHERE ts > ?", (int(time.time()) - dias * 86400,)):
+        for x in json.loads(r["strings"] or "[]"):
+            res[r["id"]] = max(res.get(r["id"], 0.0), x["i"])
+    return res
+
+
+def _strings_lectura(db, ts: int, usados, i_min: float, picos: dict | None = None, frac_sol: float = 0.0) -> dict:
+    """Strings de la lectura ts con sol suficiente: {id: {"planta", "sn", "ss": [...], "fuerte": bool}}.
+
+    "fuerte" = el mejor string da al menos frac_sol de la corriente máxima del inversor. Con poca luz
+    (amanecer, atardecer, nublado) el voltaje cae y se desparrama entre strings, así que solo se juzga
+    el voltaje con sol fuerte.
+    """
+    picos = picos or {}
     res = {}
     for r in db.execute("""SELECT l.id, l.conectado, l.strings, i.sn, i.codigo_planta FROM lecturas_inversor l
                            JOIN inversores i ON i.id=l.id WHERE l.ts=?""", (ts,)):
         if not r["conectado"]:
             continue
         ss = [s for s in json.loads(r["strings"] or "[]") if s["n"] in usados.get(r["id"], set()) or s["i"] > 0.5]
-        if ss and max(s["i"] for s in ss) >= i_min:
-            res[r["id"]] = {"planta": r["codigo_planta"], "sn": r["sn"], "ss": ss}
+        if ss and (i_max := max(s["i"] for s in ss)) >= i_min:
+            fuerte = i_max >= frac_sol * max(picos.get(r["id"], 0.0), i_max)
+            res[r["id"]] = {"planta": r["codigo_planta"], "sn": r["sn"], "ss": ss, "fuerte": fuerte}
     return res
 
 
@@ -200,27 +217,33 @@ def _relativos(lectura: dict) -> dict:
 def lineas_base(db, cfg, antes_de: int, dias: int = 30) -> dict:
     """Relación normal de cada string con sus pares (mediana de los últimos días, sin contar hoy).
 
-    Devuelve {(id, n): (rel_v, rel_i, cantidad_de_lecturas)}.
+    Devuelve {(id, n, hora): (rel_v, rel_i, lecturas)} por hora del día (así una sombra que cae todas las
+    tardes se vuelve "normal" a esa hora) y {(id, n, None): ...} con todas las horas juntas.
     """
     a = cfg["analisis"]
     h0, h1, i_min = int(a["hora_inicio_sol"]), int(a["hora_fin_sol"]), float(a["corriente_minima_a"])
-    usados = strings_usados(db)
+    frac = float(a["sol_fuerte_voltaje"])
+    usados, picos = strings_usados(db), picos_corriente(db)
     # Los días en que un string ya tenía falla no cuentan como "normales" (si no, la falla se volvería normal)
     con_falla = {(r["fecha"], r["id"], r["n"]) for r in db.execute(
-        "SELECT fecha, id, n FROM hallazgos WHERE tipo IN ('panel_caido','corriente_baja','voltaje_bajo')")}
+        "SELECT fecha, id, n FROM hallazgos WHERE tipo IN ('panel_caido','voltaje_bajo','sin_corriente')")}
     acum: dict = {}
     for (t,) in db.execute("SELECT DISTINCT ts FROM lecturas_inversor WHERE ts>=? AND ts<?",
                            (antes_de - dias * 86400, antes_de)):
         if not (h0 <= dt.datetime.fromtimestamp(t).hour < h1):
             continue
-        fecha = dt.datetime.fromtimestamp(t).date().isoformat()
-        for clave, (rv, ri) in _relativos(_strings_lectura(db, t, usados, i_min)).items():
-            if (fecha, clave[0], clave[1]) in con_falla:
+        momento = dt.datetime.fromtimestamp(t)
+        fecha = momento.date().isoformat()
+        lectura = _strings_lectura(db, t, usados, i_min, picos, frac)
+        for (iid, n), (rv, ri) in _relativos(lectura).items():
+            if (fecha, iid, n) in con_falla:
                 continue
-            acum.setdefault(clave, ([], []))
-            acum[clave][0].append(rv)
-            acum[clave][1].append(ri)
-    return {k: (statistics.median(v), statistics.median(i), len(v)) for k, (v, i) in acum.items()}
+            for clave in ((iid, n, momento.hour), (iid, n, None)):
+                v, i = acum.setdefault(clave, ([], []))
+                i.append(ri)
+                if lectura[iid]["fuerte"]:  # el voltaje "normal" se aprende solo con sol fuerte
+                    v.append(rv)
+    return {k: (statistics.median(v) if v else 0.0, statistics.median(i), len(v), len(i)) for k, (v, i) in acum.items()}
 
 
 def analizar_strings(db, cfg, ts: int, base: dict | None = None) -> None:
@@ -236,13 +259,13 @@ def analizar_strings(db, cfg, ts: int, base: dict | None = None) -> None:
         return
     i_min, umbral_i, umbral_v = float(a["corriente_minima_a"]), float(a["umbral_string_bajo"]), float(a["umbral_voltaje_bajo"])
     caida_v, caida_i = float(a["caida_voltaje_panel"]), float(a["caida_corriente_hist"])
-    min_base = int(a["lecturas_minimas_base"])
+    min_base, frac = int(a["lecturas_minimas_base"]), float(a["sol_fuerte_voltaje"])
     ignorar = {x.strip().upper() for x in a["ignorar_strings"].split(",") if x.strip()}
     fecha = dt.datetime.fromtimestamp(ts).date().isoformat()
     inicio_dia = int(dt.datetime.combine(dt.datetime.fromtimestamp(ts).date(), dt.time()).timestamp())
     if base is None:
         base = lineas_base(db, cfg, inicio_dia)
-    lectura = _strings_lectura(db, ts, strings_usados(db), i_min)
+    lectura = _strings_lectura(db, ts, strings_usados(db), i_min, picos_corriente(db), frac)
     rel = _relativos(lectura)
 
     for iid, inv in lectura.items():
@@ -254,15 +277,17 @@ def analizar_strings(db, cfg, ts: int, base: dict | None = None) -> None:
             if f"{inv['sn']}:{s['n']}".upper() in ignorar:
                 continue
             problemas = []
-            b = base.get((iid, s["n"]))
+            b_h, b_t = base.get((iid, s["n"], hora)), base.get((iid, s["n"], None))
+            # la referencia de esta hora si ya hay suficiente historia; si no, la de todo el día
+            b = b_h if b_h and b_h[3] >= min_base else b_t
             r = rel.get((iid, s["n"]))
             if s["i"] < 0.3:
                 problemas.append(("sin_corriente", f"{s['i']:.1f} A con {s['v']:.0f} V; el mejor string da {i_max:.1f} A"))
-            elif b and r and b[2] >= min_base:
+            elif b and r and b[3] >= min_base:
                 # Comparación con su propia historia
                 dv = 1 - r[0] / b[0] if b[0] else 0
                 di = 1 - r[1] / b[1] if b[1] else 0
-                if dv >= caida_v:
+                if dv >= caida_v and inv["fuerte"] and b[2] >= min_base // 2:
                     n_eq = round(1 / dv) if dv > 0 else 0
                     problemas.append(("panel_caido", f"voltaje {100 * dv:.0f}% más bajo que lo normal frente a los demás "
                                       f"({s['v']:.0f} V); equivale a ~1 panel en un string de {n_eq}"))
@@ -273,7 +298,7 @@ def analizar_strings(db, cfg, ts: int, base: dict | None = None) -> None:
                 # Sin historia todavía: umbrales fijos
                 if len(ss) >= 2 and s["i"] < umbral_i * i_max:
                     problemas.append(("corriente_baja", f"{s['i']:.1f} A = {100 * s['i'] / i_max:.0f}% del mejor string ({i_max:.1f} A)"))
-                if v_med and 50 < s["v"] < umbral_v * v_med:
+                if v_med and inv["fuerte"] and 50 < s["v"] < umbral_v * v_med:
                     problemas.append(("voltaje_bajo", f"{s['v']:.0f} V contra {v_med:.0f} V de mediana"))
             for tipo, detalle in problemas:
                 db.execute("""INSERT INTO hallazgos VALUES(?,?,?,?,1,?,?)

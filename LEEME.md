@@ -65,6 +65,10 @@ Si un string queda un 7 % o más por debajo de lo normal en 3 lecturas del mismo
 calcula a cuántos paneles equivale.
 
 - Al comparar strings en el mismo momento se cancelan las nubes y la temperatura.
+- El voltaje baja cuando oscurece (amanecer, atardecer, muy nublado). Por eso el voltaje solo se juzga con
+  **sol fuerte**: cuando el mejor string da al menos la mitad de su corriente máxima de los últimos 30 días.
+- Lo normal se aprende **por hora del día**: una sombra que cae todas las tardes (un árbol, un poste) avisa los
+  primeros días y después se toma como normal a esa hora.
 - Un string más corto por diseño no da falsas alarmas: lo que cuenta es que cambie frente a su propia historia.
 - Necesita unos 2 días de historia con sol. Mientras tanto usa umbrales fijos, menos sensibles.
 - Para saber **cuál** panel del string es, hay que ir al sitio: medir el voltaje en circuito abierto (Voc) panel por

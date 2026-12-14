@@ -32,10 +32,12 @@ jobs:
           fi
 
       - name: Resolver el servidor de Huawei
-        # El DNS de Huawei no responde a los servidores de GitHub; se pregunta a Google (8.8.8.8)
+        # El DNS de Huawei solo responde a ciertas regiones: se prueba Google (8.8.8.8) y si no, la variable FS_IP
         run: |
           host="${{ vars.FS_DOMINIO || 'intl.fusionsolar.huawei.com' }}"
           ip=$(dig +short @8.8.8.8 "$host" A | grep -E '^[0-9.]+$' | tail -1)
+          # Si desde aquí no resuelve, usar la IP guardada en la variable FS_IP del repositorio
+          [ -z "$ip" ] && ip="${{ vars.FS_IP }}" && echo "Usando IP fija de la variable FS_IP"
           if [ -n "$ip" ]; then echo "$ip $host" | sudo tee -a /etc/hosts; else echo "No se pudo resolver $host"; fi
 
       - uses: actions/setup-python@v5

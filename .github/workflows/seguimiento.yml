@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "*/30 * * * *"   # cada 30 minutos (GitHub puede retrasarlo unos minutos)
   workflow_dispatch:          # botón "Run workflow" para ejecutarlo a mano
+    inputs:
+      probar_correo:
+        description: "Enviar también un correo de prueba"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -54,7 +59,9 @@ jobs:
           SMTP_USUARIO: ${{ secrets.SMTP_USUARIO }}
           SMTP_CLAVE: ${{ secrets.SMTP_CLAVE }}
           SMTP_PARA: ${{ secrets.SMTP_PARA }}
-        run: python seguimiento.py
+        run: |
+          if [ "${{ inputs.probar_correo }}" = "true" ]; then python seguimiento.py --probar-correo; fi
+          python seguimiento.py
 
       - name: Guardar el historial (rama "datos", un solo commit)
         run: |

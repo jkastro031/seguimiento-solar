@@ -378,7 +378,7 @@ def enviar_correo(cfg, asunto: str, cuerpo: str) -> bool:
     msg.set_content(cuerpo)
     with smtplib.SMTP(c["servidor"], int(c["puerto"]), timeout=30) as s:
         s.starttls()
-        s.login(c["usuario"], c["clave"])
+        s.login(c["usuario"], c["clave"].replace(" ", ""))  # las claves de app de Gmail se copian con espacios
         s.send_message(msg)
     return True
 
